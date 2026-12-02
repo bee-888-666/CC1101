@@ -6,25 +6,305 @@
 #include "protocol_math.h"
 #include <string.h>
 
+#define BUCKET_COPIES          3U
+#define BUCKET_WAIT_MS         1000U
+#define RECENT_VALID_COUNT     16U
+
+typedef struct
+{
+    uint8_t frame[BUCKET_COPIES][RX_PACKET_LEN];
+    uint8_t count;
+} RxBucket_t;
+
+typedef struct
+{
+    uint8_t header[PROTOCOL_HEADER_LEN];
+    uint8_t decoded[VITERBI_OUTPUT_BYTES];
+    uint8_t decodedOk;
+    uint8_t crcOk;
+} DecodedCopy_t;
+
+typedef struct
+{
+    uint8_t used;
+    uint16_t sequence;
+    uint8_t key[VITERBI_OUTPUT_BYTES];
+} ValidHistory_t;
+/*完成解交织、译码、CRC*/
+static void Decode_Copy(
+    const uint8_t frame[RX_PACKET_LEN],
+    DecodedCopy_t *copy
+)
+{
+    uint8_t codedBits[VITERBI_INPUT_BITS];
+    uint8_t result;
+
+    memcpy(copy->header, frame, PROTOCOL_HEADER_LEN);
+    Math_Deinterleave(
+        &frame[PROTOCOL_HEADER_LEN],
+        codedBits
+    );
+
+    result = Math_ViterbiDecode(codedBits, copy->decoded);
+    copy->decodedOk = (uint8_t)(result == VITERBI_OK);
+    copy->crcOk = 0U;
+
+    if (copy->decodedOk != 0U)
+    {
+        copy->crcOk = Math_CRCheck(copy->header, copy->decoded);
+    }
+}
+/*多数表决*/
+static uint8_t Vote_Byte(
+    const uint8_t values[BUCKET_COPIES],
+    const uint8_t valid[BUCKET_COPIES],
+    uint8_t *voted
+)
+{
+    uint8_t i;
+    uint8_t j;
+    uint8_t validCount = 0U;
+
+    for (i = 0U; i < BUCKET_COPIES; i++)
+    {
+        if (valid[i] != 0U)
+        {
+            validCount++;
+        }
+    }
+
+    if (validCount == 0U)
+    {
+        return 0U;
+    }
+
+    for (i = 0U; i < BUCKET_COPIES; i++)
+    {
+        uint8_t frequency = 0U;
+
+        if (valid[i] == 0U)
+        {
+            continue;
+        }
+
+        for (j = 0U; j < BUCKET_COPIES; j++)
+        {
+            if ((valid[j] != 0U) && (values[j] == values[i]))
+            {
+                frequency++;
+            }
+        }
+
+        if ((uint8_t)(2U * frequency) > validCount)
+        {
+            *voted = values[i];
+            return 1U;
+        }
+    }
+
+    return 0U;
+}
+
+static uint8_t Vote_Header(
+    const DecodedCopy_t copies[BUCKET_COPIES],
+    uint8_t votedHeader[PROTOCOL_HEADER_LEN]
+)
+{
+    uint8_t valid[BUCKET_COPIES] = { 1U, 1U, 1U };
+    uint8_t values[BUCKET_COPIES];
+    uint8_t byteIndex;
+    uint8_t copyIndex;
+
+    for (byteIndex = 0U; byteIndex < PROTOCOL_HEADER_LEN; byteIndex++)
+    {
+        for (copyIndex = 0U; copyIndex < BUCKET_COPIES; copyIndex++)
+        {
+            values[copyIndex] = copies[copyIndex].header[byteIndex];
+        }
+
+        if (Vote_Byte(values, valid, &votedHeader[byteIndex]) == 0U)
+        {
+            return 0U;
+        }
+    }
+
+    return Packet_Parse(votedHeader, PROTOCOL_HEADER_LEN);
+}
+
+static uint8_t Vote_Decoded(
+    const DecodedCopy_t copies[BUCKET_COPIES],
+    uint8_t votedDecoded[VITERBI_OUTPUT_BYTES]
+)
+{
+    uint8_t valid[BUCKET_COPIES];
+    uint8_t values[BUCKET_COPIES];
+    uint8_t byteIndex;
+    uint8_t copyIndex;
+    uint8_t validCount = 0U;
+
+    for (copyIndex = 0U; copyIndex < BUCKET_COPIES; copyIndex++)
+    {
+        valid[copyIndex] = copies[copyIndex].decodedOk;
+        if (valid[copyIndex] != 0U)
+        {
+            validCount++;
+        }
+    }
+
+    if (validCount < 2U)
+    {
+        return 0U;
+    }
+
+    for (byteIndex = 0U; byteIndex < VITERBI_OUTPUT_BYTES; byteIndex++)
+    {
+        for (copyIndex = 0U; copyIndex < BUCKET_COPIES; copyIndex++)
+        {
+            values[copyIndex] = copies[copyIndex].decoded[byteIndex];
+        }
+
+        if (Vote_Byte(
+                values,
+                valid,
+                &votedDecoded[byteIndex]
+            ) == 0U)
+        {
+            return 0U;
+        }
+    }
+
+    return 1U;
+}
+
+static uint8_t Process_Bucket(
+    const RxBucket_t *bucket,
+    uint8_t resultHeader[PROTOCOL_HEADER_LEN],
+    uint8_t resultDecoded[VITERBI_OUTPUT_BYTES]
+)
+{
+    DecodedCopy_t copies[BUCKET_COPIES];
+    uint8_t votedHeader[PROTOCOL_HEADER_LEN];
+    uint8_t votedDecoded[VITERBI_OUTPUT_BYTES];
+    uint8_t copyIndex;
+
+    for (copyIndex = 0U; copyIndex < BUCKET_COPIES; copyIndex++)
+    {
+        Decode_Copy(bucket->frame[copyIndex], &copies[copyIndex]);
+    }
+
+    /* A complete CRC-valid copy is the strongest result. */
+    for (copyIndex = 0U; copyIndex < BUCKET_COPIES; copyIndex++)
+    {
+        if ((copies[copyIndex].crcOk != 0U) &&
+            (Packet_Parse(
+                copies[copyIndex].header,
+                PROTOCOL_HEADER_LEN
+            ) != 0U))
+        {
+            memcpy(resultHeader, copies[copyIndex].header,
+                   PROTOCOL_HEADER_LEN);
+            memcpy(resultDecoded, copies[copyIndex].decoded,
+                   VITERBI_OUTPUT_BYTES);
+            return 1U;
+        }
+    }
+
+    /*
+     * All copies failed CRC. Vote the header, then check every successfully
+     * decoded payload against the voted header.
+     */
+    if (Vote_Header(copies, votedHeader) == 0U)
+    {
+        return 0U;
+    }
+
+    for (copyIndex = 0U; copyIndex < BUCKET_COPIES; copyIndex++)
+    {
+        if ((copies[copyIndex].decodedOk != 0U) &&
+            (Math_CRCheck(
+                votedHeader,
+                copies[copyIndex].decoded
+            ) != 0U))
+        {
+            memcpy(resultHeader, votedHeader, PROTOCOL_HEADER_LEN);
+            memcpy(resultDecoded, copies[copyIndex].decoded,
+                   VITERBI_OUTPUT_BYTES);
+            return 1U;
+        }
+    }
+
+    /*
+     * Also vote payload + received CRC. This recovers one damaged copy when
+     * the other two decoded copies agree.
+     */
+    if ((Vote_Decoded(copies, votedDecoded) != 0U) &&
+        (Math_CRCheck(votedHeader, votedDecoded) != 0U))
+    {
+        memcpy(resultHeader, votedHeader, PROTOCOL_HEADER_LEN);
+        memcpy(resultDecoded, votedDecoded, VITERBI_OUTPUT_BYTES);
+        return 1U;
+    }
+
+    return 0U;
+}
+
+static uint8_t History_Contains(
+    const ValidHistory_t history[RECENT_VALID_COUNT],
+    uint16_t sequence,
+    const uint8_t key[VITERBI_OUTPUT_BYTES]
+)
+{
+    uint8_t i;
+
+    for (i = 0U; i < RECENT_VALID_COUNT; i++)
+    {
+        if ((history[i].used != 0U) &&
+            (history[i].sequence == sequence) &&
+            (memcmp(history[i].key, key, VITERBI_OUTPUT_BYTES) == 0))
+        {
+            return 1U;
+        }
+    }
+
+    return 0U;
+}
+
+static void History_Add(
+    ValidHistory_t history[RECENT_VALID_COUNT],
+    uint8_t *position,
+    uint16_t sequence,
+    const uint8_t key[VITERBI_OUTPUT_BYTES]
+)
+{
+    history[*position].used = 1U;
+    history[*position].sequence = sequence;
+    memcpy(
+        history[*position].key,
+        key,
+        VITERBI_OUTPUT_BYTES
+    );
+
+    *position = (uint8_t)(
+        (*position + 1U) % RECENT_VALID_COUNT
+    );
+}
 
 int main(void)
 {
     uint8_t initResult;
     uint8_t marcState;
     uint8_t result;
-    uint8_t i;
-    uint8_t finalPac[14];
-    uint8_t bitBuf[112];
-    uint8_t decoded[6];
-    uint8_t header[5];
-    uint16_t crcResult;
-    //接收三个副本
-    typedef struct{
-        uint8_t pkt[3][19];
-        uint8_t cnt;
-        uint8_t done;
-    }SeqBucket_t;
-    SeqBucket_t *b;
+    uint8_t bucketResult;
+    uint8_t resultHeader[PROTOCOL_HEADER_LEN];
+    uint8_t resultDecoded[VITERBI_OUTPUT_BYTES];
+    uint8_t historyPosition = 0U;
+    uint16_t sequence;
+    uint16_t receivedCrc;
+    RxBucket_t bucket;
+    ValidHistory_t history[RECENT_VALID_COUNT];
+
+    memset(&bucket, 0, sizeof(bucket));
+    memset(history, 0, sizeof(history));
 
     Serial_Init();
     spi_InIt();
@@ -32,26 +312,19 @@ int main(void)
     initResult = CC1101_InIt();
     if (initResult != CC1101_INIT_OK)
     {
-        Serial_Printf("CC1101 INIT FAIL: %d\r\n", initResult);
-    }
-/*
-    partnum = CC1101_ReadStatus(CC1101_PARTNUM);
-    version = CC1101_ReadStatus(CC1101_VERSION);
-    Serial_Printf("PARTNUM=%02X VERSION=%02X\r\n", partnum, version);
-
-    if ((partnum != 0x00U) || (version != 0x14U))
-    {
-        Serial_SendString("CC1101 ID FAIL\r\n");
+        Serial_Printf("CC1101 INIT FAIL: %u\r\n", initResult);
         while (1)
         {
         }
-    }*/
+    }
 
     CC1101_Exti();
     CC1101_SetRx();
     Delay_ms(10U);
 
-    marcState = (uint8_t)(CC1101_ReadStatus(CC1101_MARCSTATE) & 0x1FU);
+    marcState = (uint8_t)(
+        CC1101_ReadStatus(CC1101_MARCSTATE) & 0x1FU
+    );
     Serial_Printf("MARCSTATE=%02X\r\n", marcState);
 
     if (marcState != 0x0DU)
@@ -66,58 +339,83 @@ int main(void)
 
     while (1)
     {
-        while(!b->done ){
-        CC1101_ReadFIFO(CC1101_RX_FIFO,rx_buf,19);
-        if (!b->done && b->cnt < 3) {
-            memcpy(b->pkt[b->cnt], rx_buf, 19);  /* 拷到第 cnt 行 */
-            b->cnt++;
-            if (b->cnt == 3) {
-            b->done = 1;                  /* 三份收齐 */
+        bucket.count = 0U;
+
+        while (bucket.count < BUCKET_COPIES)
+        {
+            result = CC1101_WaitPacket(BUCKET_WAIT_MS);
+
+            if (result == CC1101_RX_FRAME_READY)
+            {
+                memcpy(
+                    bucket.frame[bucket.count],
+                    rx_buf,
+                    RX_PACKET_LEN
+                );
+                bucket.count++;
+            }
+            else
+            {
+                if (bucket.count != 0U)
+                {
+                    Serial_Printf(
+                        "BUCKET RESET count=%u\r\n",
+                        bucket.count
+                    );
+                }
+
+                if (result == CC1101_RX_FIFO_OVERFLOW)
+                {
+                    Serial_SendString("FIFO OVERFLOW\r\n");
+                }
+
+                bucket.count = 0U;
             }
         }
-    }
 
-        if (result == CC1101_RX_FRAME_READY)
+        bucketResult = Process_Bucket(
+            &bucket,
+            resultHeader,
+            resultDecoded
+        );
+
+        if (bucketResult == 0U)
         {
-        //表决头部
-         uint8_t r1;
-         uint8_t r2;
-        if(b->pkt [0][1]==b->pkt [1][1] || b->pkt [0][1]==b->pkt [2][1]){r1=b->pkt [0][1];}
-        else if(b->pkt [1][1]==b->pkt [2][1]){r1=b->pkt [1][1];}  
-        else Serial_SendString("header1 wrong\r\n");
-        if(b->pkt [0][2]==b->pkt [1][2] || b->pkt [0][2]==b->pkt [2][2]){r2=b->pkt [0][2];}
-        else if(b->pkt [1][2]==b->pkt [2][2]){r2=b->pkt [1][2];} 
-        else Serial_SendString("header2 wrong\r\n");
-        for(i=0;i<b->cnt;i++){
-                b->pkt [i][0]=0x02;
-                b->pkt [i][1]=r1;
-                b->pkt [i][2]=r2;b->pkt [i][3]=0x04;b->pkt [i][4]=0x03;         
-        }//头部表决
-        for(i=0;i<b->cnt ;i++){
-                memcpy (finalPac,b->pkt [i]+5,14);
-                memcpy(header,b->pkt [i],5);
-                Math_Deinterleave(finalPac, bitBuf);//解交织
-                Math_ViterbiDecode(bitBuf, decoded);//viterbi
-                crcResult=Math_CRCheck(header,decoded ); 
-                if(crcResult==1)
-                    {
-                        for (i = 0U; i < 6U; i++){
-                        Serial_Printf(" %02X", decoded[i]);
-                      }
-                        break ;
-                    
-                    }//一轮结束               
+            Serial_SendString("BUCKET DROP\r\n");
+            continue;
         }
-    }
-        
-        else if (result == CC1101_RX_FIFO_OVERFLOW)
+
+        sequence = (uint16_t)(
+            ((uint16_t)resultHeader[1] << 8U) |
+            resultHeader[2]
+        );
+
+        if (History_Contains(
+                history,
+                sequence,
+                resultDecoded
+            ) == 0U)
         {
-            Serial_SendString("FIFO OVERFLOW\r\n");
-        }
-        else
-        {
+            receivedCrc = (uint16_t)(
+                ((uint16_t)resultDecoded[4] << 8U) |
+                resultDecoded[5]
+            );
+
             Serial_Printf(
-                "WAIT TIMEOUT DROP=%u\r\n"
+                "seq=%04X payload=%02X %02X %02X %02X crc=%04X\r\n",
+                (unsigned int)sequence,
+                (unsigned int)resultDecoded[0],
+                (unsigned int)resultDecoded[1],
+                (unsigned int)resultDecoded[2],
+                (unsigned int)resultDecoded[3],
+                (unsigned int)receivedCrc
+            );
+
+            History_Add(
+                history,
+                &historyPosition,
+                sequence,
+                resultDecoded
             );
         }
     }
